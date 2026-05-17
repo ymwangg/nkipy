@@ -1,14 +1,30 @@
-"""Benchmarking and accuracy validation for NKIPy GPT-OSS-20B."""
+"""Benchmarking and accuracy validation for GPT-OSS-20B.
 
+Usage:
+    # Benchmark
+    python evaluate.py --benchmark -n 100 --model ~/models/gpt-oss-20b
+
+    # Generate HF baseline
+    python evaluate.py --generate-baseline -n 20 --model ~/models/gpt-oss-20b --output baseline.pt
+
+    # Validate against baseline
+    python evaluate.py --validate -n 20 --model ~/models/gpt-oss-20b --baseline-path baseline.pt
+"""
+import argparse
 import json
 import os
+import sys
 import time
 
 import torch
+from transformers import AutoTokenizer
+
+from config import get_config
+from model import GptOss20B, build_rope_cache
+from run_gpu import load_model
 
 
 def _percentile(data, pct):
-    """Compute the pct-th percentile via linear interpolation."""
     if not data:
         return 0.0
     sorted_data = sorted(data)
@@ -20,11 +36,16 @@ def _percentile(data, pct):
     return sorted_data[f] + (k - f) * (sorted_data[c] - sorted_data[f])
 
 
-def _run_once(model, input_ids):
+def run_once(model, input_ids, max_new_tokens, cos_cache, sin_cache, kv_caches):
     """Run a single generation pass and collect timing."""
+    # Reset KV caches
+    for cache_k, cache_v in kv_caches:
+        cache_k.zero_()
+        cache_v.zero_()
+
     token_times = []
     start = time.perf_counter()
-    for i, _token_id in enumerate(model.generate(input_ids)):
+    for i, _token in enumerate(model.generate(input_ids, max_new_tokens, cos_cache, sin_cache, kv_caches)):
         now = time.perf_counter()
         if i == 0:
             ttft_ms = (now - start) * 1000.0
@@ -42,34 +63,22 @@ def _run_once(model, input_ids):
     }
 
 
-def benchmark_generation(model, input_ids, num_warmup=2, num_runs=5):
-    """Benchmark a GptOss20BModel's generate() method."""
-    total_runs = num_warmup + num_runs
+def benchmark(model, input_ids, max_new_tokens, cos_cache, sin_cache, kv_caches, num_warmup=2, num_runs=5):
+    """Benchmark generation with warmup."""
     run_reports = []
+    total = num_warmup + num_runs
 
-    for run_idx in range(total_runs):
+    for run_idx in range(total):
         is_warmup = run_idx < num_warmup
-        label = (
-            f"warmup {run_idx + 1}/{num_warmup}"
-            if is_warmup
-            else f"run {run_idx - num_warmup + 1}/{num_runs}"
-        )
+        label = f"warmup {run_idx+1}/{num_warmup}" if is_warmup else f"run {run_idx-num_warmup+1}/{num_runs}"
         print(f"[benchmark] {label}...")
 
-        report = _run_once(model, input_ids)
+        report = run_once(model, input_ids, max_new_tokens, cos_cache, sin_cache, kv_caches)
 
         if not is_warmup:
             run_reports.append(report)
-            throughput = (
-                report["num_tokens"] / (report["total_time_ms"] / 1000.0)
-                if report["total_time_ms"] > 0
-                else 0.0
-            )
-            print(
-                f"  TTFT={report['ttft_ms']:.1f}ms  "
-                f"tokens={report['num_tokens']}  "
-                f"throughput={throughput:.1f} tok/s"
-            )
+            tps = report["num_tokens"] / (report["total_time_ms"] / 1000.0) if report["total_time_ms"] > 0 else 0
+            print(f"  TTFT={report['ttft_ms']:.1f}ms  tokens={report['num_tokens']}  throughput={tps:.1f} tok/s")
 
     n = len(run_reports)
     if n == 0:
@@ -78,11 +87,7 @@ def benchmark_generation(model, input_ids, num_warmup=2, num_runs=5):
     avg_ttft = sum(r["ttft_ms"] for r in run_reports) / n
     avg_total = sum(r["total_time_ms"] for r in run_reports) / n
     num_tokens = run_reports[0]["num_tokens"]
-
-    all_decode = []
-    for r in run_reports:
-        all_decode.extend(r["decode_latencies_ms"])
-
+    all_decode = [lat for r in run_reports for lat in r["decode_latencies_ms"]]
     throughput = num_tokens / (avg_total / 1000.0) if avg_total > 0 else 0.0
 
     result = {
@@ -96,115 +101,74 @@ def benchmark_generation(model, input_ids, num_warmup=2, num_runs=5):
     }
 
     print("\n=== Benchmark Results ===")
-    print(f"  TTFT:                  {result['ttft_ms']:.1f} ms")
-    print(f"  Decode latency (p50):  {result['decode_latency_p50_ms']:.1f} ms")
-    print(f"  Decode latency (p90):  {result['decode_latency_p90_ms']:.1f} ms")
-    print(f"  Decode latency (p99):  {result['decode_latency_p99_ms']:.1f} ms")
-    print(f"  Tokens generated:      {result['num_tokens']}")
-    print(
-        f"  Throughput:            {result['throughput_tokens_per_sec']:.1f} tokens/sec"
-    )
+    for k, v in result.items():
+        print(f"  {k}: {v}")
     print("=========================\n")
-
     return result
 
 
-def save_benchmark_report(result, path="benchmark_report.json"):
-    """Save benchmark result dict as JSON."""
-    with open(path, "w") as f:
-        json.dump(result, f, indent=2)
-    print(f"[benchmark] Report saved to {path}")
+def generate_hf_baseline(model_name, prompt, max_new_tokens):
+    """Generate reference token IDs using HuggingFace transformers."""
+    from transformers import AutoConfig, AutoModelForCausalLM
 
+    config = AutoConfig.from_pretrained(model_name)
+    if hasattr(config, "quantization_config"):
+        delattr(config, "quantization_config")
 
-def validate_token_ids(reference_path, submission_ids):
-    """Compare generated token IDs against a saved baseline."""
-    ref_ids = load_baseline(reference_path)
-    num_tokens = min(len(ref_ids), len(submission_ids))
-
-    ref = ref_ids[:num_tokens].reshape(num_tokens, -1)
-    sub = submission_ids[:num_tokens].reshape(num_tokens, -1)
-
-    matches = (ref == sub).float()
-    num_mismatched = int((matches == 0).sum().item())
-    top1_acc = matches.mean().item()
-    passed = num_mismatched == 0
-
-    status = "PASS" if passed else "FAIL"
-    print(f"\n=== Accuracy Validation: {status} ===")
-    print(f"  Tokens checked:        {num_tokens}")
-    print(f"  Token mismatches:      {num_mismatched}")
-    print(f"  Top-1 accuracy:        {top1_acc:.4f}")
-    if passed:
-        print(f"  All {num_tokens} tokens match.")
-    else:
-        print(f"  {num_mismatched}/{num_tokens} tokens differ.")
-    print("====================================\n")
-
-    return passed
-
-
-def generate_hf_baseline(
-    model_name, prompt, max_new_tokens, torch_dtype=torch.bfloat16
-):
-    """Generate reference token IDs using the HuggingFace transformers model."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    print(f"[validate] Loading HF model: {model_name} (dtype={torch_dtype})")
+    print(f"[baseline] Loading HF model: {model_name}")
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_name,
-        torch_dtype=torch_dtype,
-    )
+    model = AutoModelForCausalLM.from_pretrained(model_name, config=config, dtype=torch.bfloat16, device_map="auto")
     model.eval()
 
-    inputs = tokenizer(prompt, return_tensors="pt")
+    # Patch MXFP4 weights
+    from run_gpu import dequantize_mxfp4
+    from safetensors import safe_open
+    import glob
+
+    files = sorted(glob.glob(os.path.join(model_name, "model*.safetensors")))
+    raw_state = {}
+    for fpath in files:
+        with safe_open(fpath, framework="pt") as f:
+            for key in f.keys():
+                if "blocks" in key or "scales" in key or "proj_bias" in key:
+                    raw_state[key] = f.get_tensor(key)
+
+    for layer_id in range(config.num_hidden_layers):
+        prefix = f"model.layers.{layer_id}.mlp.experts"
+        for proj in ["gate_up_proj", "down_proj"]:
+            blocks_key = f"{prefix}.{proj}_blocks"
+            scales_key = f"{prefix}.{proj}_scales"
+            bias_key = f"{prefix}.{proj}_bias"
+            if blocks_key in raw_state:
+                dequant = dequantize_mxfp4(raw_state[blocks_key], raw_state[scales_key]).transpose(1, 2)
+                param = getattr(model.model.layers[layer_id].mlp.experts, proj)
+                with torch.no_grad():
+                    param.copy_(dequant.to(param.device))
+                if bias_key in raw_state:
+                    bias_param = getattr(model.model.layers[layer_id].mlp.experts, f"{proj}_bias")
+                    with torch.no_grad():
+                        bias_param.copy_(raw_state[bias_key].to(bias_param.device))
+
+    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
     input_ids = inputs["input_ids"]
 
-    print(f"[validate] Generating {max_new_tokens} tokens with HF model (greedy)...")
+    print(f"[baseline] Generating {max_new_tokens} tokens (greedy)...")
     with torch.inference_mode():
-        outputs = model.generate(
-            input_ids=input_ids,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            return_dict_in_generate=True,
-        )
+        outputs = model.generate(input_ids=input_ids, max_new_tokens=max_new_tokens, do_sample=False)
 
-    generated_ids = outputs.sequences[:, input_ids.shape[1] :]
-    token_ids = generated_ids.T.unsqueeze(-1)
-
-    generated_text = tokenizer.decode(generated_ids[0], skip_special_tokens=True)
-    print(f"[validate] HF generated: {generated_text[:200]}...")
-    print(f"[validate] HF baseline shape: {token_ids.shape}")
-
-    del model
-    return token_ids
+    generated = outputs[:, input_ids.shape[1]:]
+    text = tokenizer.decode(generated[0], skip_special_tokens=True)
+    print(f"[baseline] Output: {text[:200]}")
+    return generated.T.unsqueeze(-1)  # [num_tokens, B, 1]
 
 
-def save_baseline(tensor, path):
-    torch.save(tensor, path)
-    print(f"[validate] Saved baseline to {path}")
-
-
-def load_baseline(path):
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Baseline file not found: {path}")
-    tensor = torch.load(path, weights_only=True)
-    print(f"[validate] Loaded baseline from {path} (shape={tensor.shape})")
-    return tensor
-
-
-if __name__ == "__main__":
-    import argparse
-    import sys
-
-    parser = argparse.ArgumentParser(
-        description="Evaluate NKIPy GPT-OSS-20B: benchmark, validate, or generate baseline"
-    )
-
+def main():
+    parser = argparse.ArgumentParser()
     parser.add_argument("-n", "--max-new-tokens", type=int, default=16)
     parser.add_argument("prompt", nargs="?", default="The capital of France is")
-    parser.add_argument("--checkpoint", default="/kaena/gpt_oss_20b_shards_TP8")
     parser.add_argument("--model", default=os.path.expanduser("~/models/gpt-oss-20b"))
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--max-seq-len", type=int, default=4096)
 
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--benchmark", action="store_true")
@@ -213,60 +177,70 @@ if __name__ == "__main__":
 
     parser.add_argument("--benchmark-warmup", type=int, default=2)
     parser.add_argument("--benchmark-runs", type=int, default=5)
-    parser.add_argument(
-        "--benchmark-output", type=str, default="benchmark_report.json"
-    )
-
+    parser.add_argument("--benchmark-output", type=str, default="benchmark_report.json")
     parser.add_argument("--baseline-path", type=str, default="baseline_tokens.pt")
     parser.add_argument("--output", type=str, default="baseline_tokens.pt")
-    parser.add_argument(
-        "--dtype",
-        type=str,
-        default="bfloat16",
-        choices=["float32", "float16", "bfloat16"],
-    )
 
     args = parser.parse_args()
 
     if args.generate_baseline:
-        dtype_map = {
-            "float32": torch.float32,
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-        }
-        ref_ids = generate_hf_baseline(
-            model_name=args.model,
-            prompt=args.prompt,
-            max_new_tokens=args.max_new_tokens,
-            torch_dtype=dtype_map[args.dtype],
+        ref_ids = generate_hf_baseline(args.model, args.prompt, args.max_new_tokens)
+        torch.save(ref_ids, args.output)
+        print(f"[baseline] Saved to {args.output}")
+        return
+
+    # Load model
+    device = args.device
+    model, config = load_model(args.model, device)
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    inputs = tokenizer(args.prompt, return_tensors="pt")
+    input_ids = inputs["input_ids"].to(device)
+
+    cos_cache, sin_cache = build_rope_cache(
+        config.head_dim, args.max_seq_len,
+        config.rope_theta, config.rope_scaling_factor,
+        config.rope_original_max_position_embeddings,
+        device=device, dtype=torch.bfloat16,
+    )
+    kv_caches = [
+        (
+            torch.zeros(1, args.max_seq_len, config.num_kv_heads, config.head_dim, dtype=torch.bfloat16, device=device),
+            torch.zeros(1, args.max_seq_len, config.num_kv_heads, config.head_dim, dtype=torch.bfloat16, device=device),
         )
-        save_baseline(ref_ids, args.output)
-    else:
-        import torch.distributed as dist
+        for _ in range(config.num_layers)
+    ]
 
-        from gpt_oss_20b import load_model
+    if args.benchmark:
+        result = benchmark(
+            model, input_ids, args.max_new_tokens, cos_cache, sin_cache, kv_caches,
+            num_warmup=args.benchmark_warmup, num_runs=args.benchmark_runs,
+        )
+        with open(args.benchmark_output, "w") as f:
+            json.dump(result, f, indent=2)
+        print(f"Saved to {args.benchmark_output}")
 
-        model, input_ids, _ = load_model(args)
+    elif args.validate:
+        # Reset caches
+        for ck, cv in kv_caches:
+            ck.zero_()
+            cv.zero_()
+        token_ids = []
+        for i, tok in enumerate(model.generate(input_ids, args.max_new_tokens, cos_cache, sin_cache, kv_caches)):
+            token_ids.append(tok.cpu())
+        sub = torch.stack(token_ids)
 
-        if args.benchmark:
-            dist.barrier()
-            result = benchmark_generation(
-                model,
-                input_ids,
-                num_warmup=args.benchmark_warmup,
-                num_runs=args.benchmark_runs,
-            )
-            if dist.get_rank() == 0:
-                save_benchmark_report(result, args.benchmark_output)
+        ref = torch.load(args.baseline_path, weights_only=True)
+        n = min(len(ref), len(sub))
+        matches = (ref[:n].reshape(n, -1) == sub[:n].reshape(n, -1)).float()
+        mismatched = int((matches == 0).sum().item())
+        status = "PASS" if mismatched == 0 else "FAIL"
+        print(f"\n=== Validation: {status} ===")
+        print(f"  Tokens checked: {n}")
+        print(f"  Mismatches: {mismatched}")
+        print(f"  Accuracy: {matches.mean():.4f}")
+        if mismatched > 0:
+            sys.exit(1)
 
-        elif args.validate:
-            token_ids = []
-            for i, token_id in enumerate(model.generate(input_ids)):
-                if i >= args.max_new_tokens:
-                    break
-                token_ids.append(token_id.clone())
-            sub_ids = torch.stack(token_ids)
 
-            passed = validate_token_ids(args.baseline_path, sub_ids)
-            if not passed:
-                sys.exit(1)
+if __name__ == "__main__":
+    main()
