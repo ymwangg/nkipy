@@ -239,19 +239,27 @@ class GptOss20B(nn.Module):
         self.norm = RMSNorm(config.hidden_size, eps=config.norm_eps)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
-    def forward(self, input_ids, start_pos, cos_cache, sin_cache, kv_caches):
+    def forward(self, input_ids, start_pos, cos_cache, sin_cache, kv_caches,
+                aux_layer_indices=None):
+        """Forward pass. If aux_layer_indices is provided, also returns auxiliary hidden states."""
         x = self.embed_tokens(input_ids)
         seq_len = x.shape[1]
 
         cos = cos_cache[start_pos:start_pos + seq_len]
         sin = sin_cache[start_pos:start_pos + seq_len]
 
+        aux_states = [] if aux_layer_indices else None
         for i, layer in enumerate(self.layers):
             cache_k, cache_v = kv_caches[i]
             x = layer(x, start_pos, cos, sin, cache_k, cache_v)
+            if aux_layer_indices and i in aux_layer_indices:
+                aux_states.append(x)
 
         x = self.norm(x)
         logits = self.lm_head(x[:, -1:, :])
+
+        if aux_layer_indices:
+            return logits, aux_states
         return logits
 
     @torch.inference_mode()
