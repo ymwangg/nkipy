@@ -123,7 +123,9 @@ def speculative_generate(
         draft_ids = draft_logits.argmax(dim=-1)  # [B, K]
         draft_pos += K
 
-        # === Verify: run base model on [prev_token] + draft_tokens (full logits) ===
+        # === Verify: run base model on [prev_token, draft_0, ..., draft_{K-1}] ===
+        # prev_token at base_pos, draft tokens at base_pos+1..base_pos+K
+        # The output at position i predicts the token AFTER verify_ids[i]
         verify_ids = torch.cat([prev_token, draft_ids], dim=1)  # [B, 1+K]
         x = base_model.embed_tokens(verify_ids)
         S = x.shape[1]
@@ -140,10 +142,10 @@ def speculative_generate(
         x_normed = base_model.norm(x)
         full_logits = base_model.lm_head(x_normed)  # [B, 1+K, vocab]
         verify_tokens = full_logits.argmax(dim=-1)  # [B, 1+K]
+        # verify_tokens[0, 0] = base prediction after prev_token = should be draft_ids[0]
+        # verify_tokens[0, i] = base prediction after seeing prev_token + draft_ids[:i]
 
         # === Accept/reject ===
-        # verify_tokens[b, i] = what base predicts given context + verify_ids[:i+1]
-        # draft_ids[b, i] should match verify_tokens[b, i]
         accepted = 0
         for i in range(K):
             if verify_tokens[0, i].item() == draft_ids[0, i].item():
@@ -151,32 +153,39 @@ def speculative_generate(
             else:
                 break
 
+        # Advance base_pos for prev_token + accepted draft tokens
+        base_pos += 1 + accepted
+
         # Yield accepted draft tokens
         for i in range(accepted):
-            base_pos += 1
             generated += 1
             yield draft_ids[:, i:i+1], True
             if generated >= max_new_tokens:
                 return
 
-        # Yield the correction token (base model's prediction at the rejection point)
+        # Yield the correction token
         correction = verify_tokens[:, accepted:accepted+1]
-        base_pos += 1
         generated += 1
         yield correction, False
         if generated >= max_new_tokens:
             return
 
-        # === Roll back base KV cache to only keep accepted positions ===
-        # We processed 1+K tokens but only keep 1+accepted
-        # Need to invalidate cache entries beyond base_pos
-        # (The cache is pre-allocated, so positions beyond base_pos are just stale — fine)
+        # === Roll back KV caches beyond accepted positions ===
+        rollback_end = base_pos + (K - accepted)
+        for cache_k, cache_v in kv_caches_base:
+            cache_k[:, base_pos:rollback_end] = 0
+            cache_v[:, base_pos:rollback_end] = 0
 
         # Roll back draft KV cache
+        old_draft_pos = draft_pos
         draft_pos = draft_pos - K + accepted + 1
+        for cache_k, cache_v in kv_caches_draft:
+            cache_k[:, draft_pos:old_draft_pos] = 0
+            cache_v[:, draft_pos:old_draft_pos] = 0
 
         # Update hidden state for next iteration
         prev_token = correction
-        aux_idx = accepted  # position in the verify batch
+        # aux_states has shape [B, 1+K, H] — take position 'accepted' (after prev_token)
+        aux_idx = accepted
         last_aux = torch.cat([s[:, aux_idx:aux_idx+1, :] for s in aux_states], dim=-1)
         last_hidden = draft_model.combine_hidden_states(last_aux)
