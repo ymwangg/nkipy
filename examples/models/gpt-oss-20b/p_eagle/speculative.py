@@ -67,7 +67,7 @@ def speculative_generate(
     """
     if aux_layer_indices is None:
         n_layers = base_model.config.num_layers
-        aux_layer_indices = [n_layers // 3, 2 * n_layers // 3, n_layers - 1]
+        aux_layer_indices = [2, n_layers // 2, n_layers - 3]
 
     B = input_ids.shape[0]
     device = input_ids.device
@@ -98,26 +98,30 @@ def speculative_generate(
     prev_token = first_token
 
     while generated < max_new_tokens:
-        # === Draft phase: generate K tokens autoregressively ===
-        draft_tokens = []
-        draft_token = prev_token
-        cur_hidden = last_hidden
-
+        # === Draft phase: parallel drafting (single forward pass for K tokens) ===
         K = min(num_speculative, max_new_tokens - generated)
-        for _ in range(K):
-            draft_logits = draft_model(
-                draft_token, draft_pos, cur_hidden,
-                cos_cache_draft, sin_cache_draft, kv_caches_draft,
-            )
-            draft_next = draft_logits[:, -1, :].argmax(dim=-1, keepdim=True)
-            draft_tokens.append(draft_next)
-            draft_token = draft_next
-            cur_hidden = draft_model.combine_hidden_states(
-                draft_model.mask_hidden.expand(B, 1, -1)
-            )
-            draft_pos += 1
 
-        draft_ids = torch.cat(draft_tokens, dim=1)  # [B, K]
+        # Build input: [prev_token, mask_token, mask_token, ...]
+        mask_id = draft_model.ptd_token_id
+        mask_ids = torch.full((B, K - 1), mask_id, dtype=prev_token.dtype, device=device)
+        draft_input_ids = torch.cat([prev_token, mask_ids], dim=1)  # [B, K]
+
+        # Build hidden states: [last_hidden, mask_hidden, mask_hidden, ...]
+        mask_h = draft_model.combine_hidden_states(
+            draft_model.mask_hidden.expand(B, 1, -1)
+        )
+        if K > 1:
+            hidden_input = torch.cat([last_hidden, mask_h.expand(B, K - 1, -1)], dim=1)
+        else:
+            hidden_input = last_hidden
+
+        # Single forward pass produces logits for all K positions
+        draft_logits = draft_model(
+            draft_input_ids, draft_pos, hidden_input,
+            cos_cache_draft, sin_cache_draft, kv_caches_draft,
+        )
+        draft_ids = draft_logits.argmax(dim=-1)  # [B, K]
+        draft_pos += K
 
         # === Verify: run base model on [prev_token] + draft_tokens (full logits) ===
         verify_ids = torch.cat([prev_token, draft_ids], dim=1)  # [B, 1+K]
