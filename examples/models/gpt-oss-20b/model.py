@@ -88,7 +88,6 @@ class Attention(nn.Module):
 
         self.qkv_proj = nn.Linear(config.hidden_size, q_dim + 2 * kv_dim, bias=True)
         self.o_proj = nn.Linear(q_dim, config.hidden_size, bias=True)
-        # Attention sinks: one learnable logit per head
         self.sinks = nn.Parameter(torch.zeros(self.n_heads))
 
     def forward(self, x, start_pos, cos, sin, cache_k, cache_v):
@@ -103,39 +102,44 @@ class Attention(nn.Module):
 
         xq, xk = apply_rotary_emb(xq, xk, cos, sin)
 
-        # KV cache
+        # KV cache update
         cache_k[:, start_pos:start_pos + S] = xk
         cache_v[:, start_pos:start_pos + S] = xv
 
-        keys = cache_k[:, :start_pos + S]
-        values = cache_v[:, :start_pos + S]
+        k_len = start_pos + S
+        keys = cache_k[:, :k_len]    # [B, k_len, n_kv, D]
+        values = cache_v[:, :k_len]
 
-        # GQA expand
+        # GQA expand KV heads
         if self.n_rep > 1:
-            keys = keys.unsqueeze(3).expand(-1, -1, -1, self.n_rep, -1).reshape(B, -1, self.n_heads, self.head_dim)
-            values = values.unsqueeze(3).expand(-1, -1, -1, self.n_rep, -1).reshape(B, -1, self.n_heads, self.head_dim)
+            keys = keys.unsqueeze(3).expand(-1, -1, -1, self.n_rep, -1).reshape(B, k_len, self.n_heads, self.head_dim)
+            values = values.unsqueeze(3).expand(-1, -1, -1, self.n_rep, -1).reshape(B, k_len, self.n_heads, self.head_dim)
 
         # BSHD -> BHSD
-        xq = xq.transpose(1, 2)
-        keys = keys.transpose(1, 2)
+        xq = xq.transpose(1, 2)        # [B, n_heads, S, D]
+        keys = keys.transpose(1, 2)    # [B, n_heads, k_len, D]
         values = values.transpose(1, 2)
 
-        # Attention scores
-        k_len = keys.shape[2]
+        # Attention scores: [B, n_heads, S, k_len]
         attn_weights = torch.matmul(xq, keys.transpose(-2, -1)) * self.scaling
 
-        # Causal mask
-        mask = torch.triu(torch.full((k_len, k_len), -1e5, device=x.device, dtype=attn_weights.dtype), diagonal=1)
-        if self.is_sliding:
-            mask += torch.tril(torch.full((k_len, k_len), -1e5, device=x.device, dtype=attn_weights.dtype), diagonal=-self.config.sliding_window)
-        attn_weights = attn_weights + mask[None, None, -S:, :k_len]
+        # Causal + sliding window mask (only needed for prefill; decode S=1 is always causal)
+        if S > 1:
+            mask = torch.triu(torch.full((S, k_len), -1e5, device=x.device, dtype=attn_weights.dtype), diagonal=start_pos + 1)
+            if self.is_sliding:
+                mask += torch.tril(torch.full((S, k_len), -1e5, device=x.device, dtype=attn_weights.dtype), diagonal=start_pos - self.config.sliding_window)
+            attn_weights = attn_weights + mask[None, None]
+        elif self.is_sliding and k_len > self.config.sliding_window:
+            # Decode: mask out positions beyond sliding window
+            mask = torch.zeros(1, 1, 1, k_len, device=x.device, dtype=attn_weights.dtype)
+            mask[:, :, :, :k_len - self.config.sliding_window] = -1e5
+            attn_weights = attn_weights + mask
 
-        # Attention sinks: append a learnable logit per head
+        # Attention sinks
         sinks = self.sinks.reshape(1, -1, 1, 1).expand(B, -1, S, -1)
         combined = torch.cat([attn_weights, sinks], dim=-1)
-        combined = combined - combined.max(dim=-1, keepdim=True).values
+        combined = combined - combined.amax(dim=-1, keepdim=True)
         probs = F.softmax(combined, dim=-1, dtype=torch.float32)
-        # Drop the sink probability
         attn_weights = probs[..., :-1].to(x.dtype)
 
         output = torch.matmul(attn_weights, values)
@@ -171,18 +175,30 @@ class MoELayer(nn.Module):
     def forward(self, x):
         B, S, D = x.shape
         x_flat = x.reshape(-1, D)
+        N = x_flat.shape[0]
 
         # Router: softmax over top-k only
         router_logits = self.router(x_flat)
         top_values, top_indices = torch.topk(router_logits, self.top_k, dim=-1)
         routing_weights = F.softmax(top_values, dim=-1, dtype=torch.float32).to(x.dtype)
 
-        # Process experts
+        # Fast path for decode (single token): avoid scatter/gather overhead
+        if N == 1:
+            output = torch.zeros(1, D, device=x.device, dtype=x.dtype)
+            for k in range(self.top_k):
+                eidx = top_indices[0, k]
+                gate_up = x_flat @ self.gate_up_weight[eidx] + self.gate_up_bias[eidx]
+                gated = self._apply_gate(gate_up)
+                expert_out = gated @ self.down_weight[eidx] + self.down_bias[eidx]
+                output += routing_weights[0, k] * expert_out
+            return output.reshape(B, S, D)
+
+        # Prefill: process each expert that has tokens routed to it
         output = torch.zeros_like(x_flat)
-        expert_mask = F.one_hot(top_indices, num_classes=self.n_experts).permute(2, 1, 0)
+        expert_mask = F.one_hot(top_indices, num_classes=self.n_experts)  # [N, top_k, n_experts]
+        expert_mask = expert_mask.permute(2, 1, 0)  # [n_experts, top_k, N]
 
         for expert_idx in range(self.n_experts):
-            # Find tokens routed to this expert
             top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
             if token_idx.numel() == 0:
                 continue
@@ -240,13 +256,15 @@ class GptOss20B(nn.Module):
 
     @torch.inference_mode()
     def generate(self, input_ids, max_new_tokens, cos_cache, sin_cache, kv_caches):
-        """Generate tokens autoregressively."""
+        """Generate tokens autoregressively with KV cache."""
         B, context_len = input_ids.shape
 
+        # Prefill: process full context, cache all KV
         logits = self(input_ids, 0, cos_cache, sin_cache, kv_caches)
         next_token = logits[:, -1, :].argmax(dim=-1, keepdim=True)
         yield next_token
 
+        # Decode: one token at a time, reusing cached KV
         for pos in range(context_len, context_len + max_new_tokens - 1):
             logits = self(next_token, pos, cos_cache, sin_cache, kv_caches)
             next_token = logits[:, -1, :].argmax(dim=-1, keepdim=True)

@@ -118,11 +118,16 @@ def main():
     parser.add_argument("--model", default=os.path.expanduser("~/models/gpt-oss-20b"))
     parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     parser.add_argument("--max-seq-len", type=int, default=4096)
+    parser.add_argument("--compile", action="store_true", help="Use torch.compile for decode")
     args = parser.parse_args()
 
     device = args.device
     print(f"Loading model from {args.model} onto {device}...")
     model, config = load_model(args.model, device)
+
+    if args.compile and device == "cuda":
+        print("Compiling model with torch.compile...")
+        model = torch.compile(model, mode="reduce-overhead")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     inputs = tokenizer(args.prompt, return_tensors="pt")
